@@ -38,6 +38,10 @@ import {
   copilotRuntimeNodeHttpEndpoint,
 } from "@copilotkit/runtime";
 import OpenAI from "openai";
+// The Vercel AI SDK provider that CopilotKit's runtime uses under the hood. We
+// import it directly to choose the OpenAI API surface ourselves — see the
+// Chat Completions note above the agent below.
+import { createOpenAI } from "@ai-sdk/openai";
 // BuiltInAgent is the runtime's default agent — the thing that actually calls the
 // LLM. It only ships from the /v2 subpath, while CopilotRuntime comes from the
 // root (the root re-exports the v2 runtime, not the agent).
@@ -90,6 +94,28 @@ const deepgram = new DeepgramClient({ apiKey: DEEPGRAM_API_KEY });
 const openai = new OpenAI({ apiKey: OPENAI_API_KEY, baseURL: OPENAI_BASE_URL });
 const serviceAdapter = new OpenAIAdapter({ openai, model: OPENAI_MODEL });
 
+// The model the agent below actually calls, pinned to OpenAI's **Chat
+// Completions** API (`POST /v1/chat/completions`).
+//
+// Why not `serviceAdapter.getLanguageModel()`, which would save these two lines:
+// it returns a model whose provider is `openai.responses`, i.e. the newer
+// Responses API (`POST /v1/responses`). Against api.openai.com both work, so the
+// difference is invisible — until you point OPENAI_BASE_URL at anything else.
+// Most OpenAI-compatible servers (vLLM, llama.cpp, LM Studio, Ollama, and the
+// provider compat layers) implement Chat Completions and NOT Responses, so the
+// adapter's default 404s there and the runtime reports a bare `RUN_ERROR: Not
+// Found` — with a working /v1/models and a working /v1/chat/completions sitting
+// right next to it, which makes it read like a CopilotKit bug rather than an
+// endpoint mismatch.
+//
+// `.chat()` is the portable choice: universally supported, and this demo uses no
+// Responses-only feature (server-side tools, reasoning-item passthrough). If you
+// later want those on OpenAI proper, swap `.chat(...)` for `.responses(...)`.
+const chatModel = createOpenAI({
+  apiKey: OPENAI_API_KEY,
+  baseURL: OPENAI_BASE_URL,
+}).chat(OPENAI_MODEL);
+
 // --- The persona -------------------------------------------------------------
 // The prompt itself lives in ./prompt.mjs; this is where it enters the request.
 //
@@ -106,15 +132,14 @@ const serviceAdapter = new OpenAIAdapter({ openai, model: OPENAI_MODEL });
 // The supported server-side route is BuiltInAgent's `prompt` option. Naming the
 // default agent ourselves is otherwise exactly what the runtime does implicitly
 // when `agents` is empty — it builds `default` from the adapter's language model
-// — so we reuse `serviceAdapter.getLanguageModel()` and keep every .env-based
-// key/baseURL decision above in one place.
+// — so we hand it `chatModel`, built from the same .env key/baseURL/model above.
 //
 // Bonus for a voice demo: the persona stays on the server, so it never ships in
 // the browser bundle and a client can't edit it.
 const runtime = new CopilotRuntime({
   agents: {
     default: new BuiltInAgent({
-      model: serviceAdapter.getLanguageModel(),
+      model: chatModel,
       prompt: SYSTEM_PROMPT,
     }),
   },
