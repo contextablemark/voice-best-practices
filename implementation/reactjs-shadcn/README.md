@@ -207,10 +207,23 @@ search, no weather, no memory — because `/api/chat` wires none up. Say nothing
 about capabilities you didn't build, or the model will cheerfully invent the
 answer out loud.
 
-## Streaming TTS (optional upgrade)
+## Streaming TTS
 
-This example speaks each reply once generation **completes**, which keeps the
-brain simple. To start speaking sooner, split the streamed text into sentences as
-it arrives in [`useChat`](src/hooks/useChat.js) and feed each into `tts.speak()`
-as it completes (Best practice #11). The capture / turn-taking / barge-in /
-playback machinery stays the same.
+The reply is spoken **sentence by sentence as it generates**, not after
+generation completes — so time-to-first-audio is one sentence, not one whole
+reply (Best practice #13).
+
+Both halves stream. [`useChat`](src/hooks/useChat.js) reads the `/api/chat`
+response body and calls `onChunk(text)` as each delta lands, and `respond` passes
+that callback straight through to the orchestrator. `extractSentences()` in
+[`conversation.js`](src/lib/conversation.js) then cuts the growing buffer at
+sentence boundaries and sends each sentence as its own `Speak` + `Flush`.
+
+Two consequences worth knowing, both handled in `conversation.js`:
+
+- **A drained player queue no longer means the turn is over** — it empties in the
+  gaps between sentences. `maybeSettle()` returns to `listening` only once
+  generation has stopped, every `Flush` has been acknowledged
+  (`outstandingFlushes`), *and* the player is dry.
+- **`onChunk` is optional.** A responder that ignores it and just returns a
+  string is spoken in one piece, so the seam supports both shapes.

@@ -175,6 +175,42 @@ const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const serviceAdapter = new AnthropicAdapter({ anthropic, model: "claude-sonnet-5" });
 ```
 
+### Pointing at a local or self-hosted model
+
+Any OpenAI-compatible server works with **no code change** — set `OPENAI_BASE_URL`
+and `OPENAI_MODEL` in `.env` (`OPENAI_API_KEY` still needs a placeholder value,
+since the server fail-fasts on a blank one even when the endpoint wants no auth):
+
+```sh
+OPENAI_API_KEY=not-needed
+OPENAI_BASE_URL=http://localhost:8000/v1
+OPENAI_MODEL=…            # whatever `curl $OPENAI_BASE_URL/models` reports
+```
+
+Two things decide whether this works, and both cost real time to diagnose:
+
+- **Chat Completions vs Responses.** `server.mjs` builds the agent's model with
+  `createOpenAI(…).chat(…)`, pinning `POST /v1/chat/completions`. The obvious
+  shorter spelling, `serviceAdapter.getLanguageModel()`, yields an
+  `openai.responses` model that calls `POST /v1/responses` — which OpenAI serves
+  but vLLM, llama.cpp, LM Studio and Ollama generally **404**. The symptom is a
+  bare `RUN_ERROR: Not Found` from the runtime while `/v1/models` and
+  `/v1/chat/completions` both answer fine, so it reads like a CopilotKit bug.
+- **Reasoning models are a poor fit for voice.** They stream chain-of-thought in
+  a separate `reasoning` field and emit `content` only afterward, so TTS stays
+  silent through the thinking and then speaks late. Worse, a small `max_tokens`
+  can be consumed entirely by reasoning, returning `content: null` — silence with
+  no error. Use a non-reasoning model, or a server-side "no-think" variant.
+
+Verify any endpoint before wiring it up — this should print a sentence, not a
+`reasoning` field:
+
+```sh
+curl -s $OPENAI_BASE_URL/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"'"$OPENAI_MODEL"'","messages":[{"role":"user","content":"Say hi."}],"max_tokens":100}' \
+  | python3 -c 'import json,sys; m=json.load(sys.stdin)["choices"][0]["message"]; print("content:",repr(m.get("content"))); print("reasoning:",len(m.get("reasoning") or ""))'
+```
+
 ## The system prompt
 
 The persona lives in [`server/prompt.mjs`](server/prompt.mjs) — the same module
@@ -204,14 +240,14 @@ So [`server/server.mjs`](server/server.mjs) names the default agent explicitly:
 
 ```js
 import { BuiltInAgent } from "@copilotkit/runtime/v2";   // not the root export
+import { createOpenAI } from "@ai-sdk/openai";
 
-const serviceAdapter = new OpenAIAdapter({ openai, model: OPENAI_MODEL });
+const chatModel = createOpenAI({ apiKey: OPENAI_API_KEY, baseURL: OPENAI_BASE_URL })
+  .chat(OPENAI_MODEL);                                   // Chat Completions — see below
+
 const runtime = new CopilotRuntime({
   agents: {
-    default: new BuiltInAgent({
-      model: serviceAdapter.getLanguageModel(),
-      prompt: SYSTEM_PROMPT,
-    }),
+    default: new BuiltInAgent({ model: chatModel, prompt: SYSTEM_PROMPT }),
   },
 });
 ```
@@ -246,10 +282,56 @@ register frontend functions the model can call, and
 [`useCopilotReadable`](https://docs.copilotkit.ai) to expose app state to it. The
 voice loop doesn't change — you're just giving the brain hands.
 
-## Streaming TTS (optional upgrade)
+## Streaming TTS
 
-This example speaks each reply once generation **completes**, which keeps the
-bridge simple. To start speaking sooner, watch the in-progress assistant message
-in the `messages` list and feed new sentence-sized chunks into `tts.speak()` as
-they stream (Best practice #11). The capture / turn-taking / barge-in / playback
-machinery stays the same.
+The reply is spoken **sentence by sentence as the LLM generates it**, not after
+generation completes. Time-to-first-audio is one sentence, not one whole reply —
+which on a slow model or a multi-step agent is the difference between a
+conversation and a wait.
+
+It works end to end because both halves stream:
+
+1. **The bridge emits deltas.** The render-driven observer in
+   [`useCopilotVoiceBridge.js`](src/hooks/useCopilotVoiceBridge.js) watches the
+   in-progress assistant message grow and forwards only the newly-arrived tail
+   (`content.slice(emitted)`) through `respond`'s `onChunk` callback.
+2. **The orchestrator cuts sentences.** `extractSentences()` in
+   [`conversation.js`](src/lib/conversation.js) pulls complete sentences out of
+   the growing buffer and sends each as its own `Speak` + `Flush`.
+
+Three details in that second step are load-bearing:
+
+- **Boundaries are only cut when a terminator is followed by whitespace**, so
+  `3.14` and `v1.2` don't split mid-token. The trailing partial sentence is
+  carried into the next chunk.
+- **`MAX_SPEAK_BUFFER` (240 chars) is an escape hatch.** A long unpunctuated run
+  would otherwise sit in the buffer forever, so past that length it flushes at
+  the last word break and audio keeps flowing.
+- **Every `Speak` is guarded on the turn index.** A sentence that arrives after
+  the user barged in is dropped rather than spoken into a turn nobody is
+  listening to.
+
+### The part that isn't obvious: knowing when the turn is over
+
+Speaking per sentence means the player queue **empties between sentences**. A
+drained queue no longer means "the reply is finished" — it usually just means the
+next sentence hasn't arrived yet. Treating it as the end would flip the UI back
+to `listening` in the middle of the agent talking.
+
+So `maybeSettle()` returns to `listening` only when all three hold:
+
+| Condition | Tracked by | Means |
+|---|---|---|
+| the LLM has stopped generating | `generating` | no more text is coming |
+| every `Flush` has been acknowledged | `outstandingFlushes`, decremented on Deepgram's `Flushed` control message | no more audio is coming |
+| the player has drained | `player.isPlaying` | nothing is still in the speakers |
+
+Miss any one of them and the state machine lies to the user — which is exactly
+what Best practice #2 exists to prevent.
+
+### Non-streaming responders still work
+
+`onChunk` is optional. A `respond()` that ignores it and simply returns a string
+is spoken in one piece: `commitTurn` tracks whether any chunk arrived and falls
+back to `speak(reply)` if none did. That's what keeps the default `echoResponder`
+— and any synchronous brain you drop into the seam — working unchanged.

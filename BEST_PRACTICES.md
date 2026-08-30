@@ -185,9 +185,19 @@ Surface problems where the user can see them, not just the console
 
 The demo's "brain" is a one-liner (`echoResponder`) behind a `respond(text)`
 seam in [`conversation.js`](public/src/conversation.js). To make this a real
-assistant, replace it with a call to your LLM (it may return a `Promise<string>`,
-or you can stream tokens straight into `tts.speak()` as they arrive). Everything
-else — capture, turn-taking, barge-in, playback, teardown — stays the same.
+assistant, replace it with a call to your LLM. Everything else — capture,
+turn-taking, barge-in, playback, teardown — stays the same.
+
+The seam takes two shapes, and both are supported everywhere in this repo:
+
+- `respond(text)` returns a string or `Promise<string>` — spoken in one piece.
+- `respond(text, onChunk)` streams: call `onChunk(delta)` as tokens arrive and
+  the reply is spoken **sentence by sentence while it generates**.
+
+Prefer the streaming shape. Time-to-first-audio is the metric a voice UI lives
+or dies by, and waiting for a complete reply spends the model's entire
+generation time on silence — the same fixed-latency mistake #3 rejects for
+turn detection. Every example here streams; see #13 for what it costs you.
 
 ## 12. Keep one TTS socket for the whole session
 
@@ -219,6 +229,43 @@ is the honest behavior for a demo but not enough for production.
 See [Cross-Turn Context](https://developers.deepgram.com/docs/flux-tts/context).
 
 Aura (`/v1/speak`) has no equivalent — each turn is synthesized independently.
+
+## 13. Speak the reply as it generates, and fix what that breaks
+
+Don't wait for a complete reply before synthesizing it. Buffer the streaming
+text, cut it at sentence boundaries, and send each sentence to TTS as it
+finishes. Time-to-first-audio becomes one sentence instead of one whole reply —
+and it stays flat as replies get longer or the brain gets slower.
+
+Three things make the cutting safe, all in `extractSentences()` /
+[`conversation.js`](public/src/conversation.js):
+
+- **Only cut on a terminator followed by whitespace.** `.` `!` `?` `…` end a
+  sentence; a newline is always a hard break. Requiring the whitespace is what
+  stops `3.14` and `v1.2` splitting mid-token. Carry the trailing partial
+  sentence into the next chunk.
+- **Cap the buffer.** Text with no punctuation — a list, a code block, a
+  rambling clause — would otherwise never flush. Past a threshold (240 chars
+  here), cut at the last word break instead.
+- **Guard every send on the turn index.** A sentence that finishes after the
+  user barged in must be dropped, not spoken.
+
+**The part that bites: a drained audio queue no longer means the turn is over.**
+Playing sentence-by-sentence, the queue empties in the *gaps between sentences*.
+Treat that as the end and the UI flips back to "listening" while the agent is
+still talking — precisely the contradiction #2 exists to prevent. Settle the
+turn only when all three hold:
+
+| Condition | Means |
+|---|---|
+| the responder has stopped generating | no more text is coming |
+| every `Flush` has been acknowledged (`Flushed`) | no more audio is coming |
+| the player has drained | nothing is still in the speakers |
+
+The third is the obvious one and the least sufficient on its own.
+
+Keep the non-streaming path working: if the responder never emits a chunk, speak
+its return value in one piece (#11). One seam, both shapes.
 
 ---
 
